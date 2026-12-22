@@ -1,174 +1,92 @@
-# -k8s-ha-cluster-with-crio-
-etup a highly available Kubernetes cluster (3 masters, 2 workers) from scratch using kubeadm and CRI-O on Ubuntu 22.04. Includes automation scripts, configuration files, and networking setup (Flannel CNI)
-# CRI-O and Kubernetes Installation Guide on Ubuntu 22.04
+# Highly Available Kubernetes Cluster with kubeadm and CRI-O
 
+[![ShellCheck](https://github.com/AbdullahDawii/k8s-ha-cluster-crio/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/AbdullahDawii/k8s-ha-cluster-crio/actions/workflows/shellcheck.yml)
 
-## Step 1: Update System and Install Required Packages
-```bash
-sudo -i
-sudo apt update
-sudo apt install -y apt-transport-https ca-certificates curl gnupg2 software-properties-common
-```
+Build a **3 control-plane + 2 worker** Kubernetes cluster from scratch on Ubuntu 22.04,
+using **kubeadm**, **CRI-O** as the container runtime and **Calico** as the CNI.
 
-## Step 2: Add CRI-O Repository
-```bash
-export OS=xUbuntu_22.04
-export CRIO_VERSION=1.24
-```
-
-### Add the CRI-O Kubic repository
-```bash
-echo "deb https://download.opensuse.org/repositories/devel:/kubic:/libcontainers:/stable/$OS/ /" | \
-    sudo tee /etc/apt/sources.list.d/devel:kubic:libcontainers:stable.list
-echo "deb http://download.opensuse.org/repositories/devel:/kubic:/libcontainers:/stable:/cri-o:/$CRIO_VERSION/$OS/ /" | \
-    sudo tee /etc/apt/sources.list.d/devel:kubic:libcontainers:stable:cri-o:$CRIO_VERSION.list
-```
-
-### Import the GPG key for the CRI-O repository
-```bash
-curl -L https://download.opensuse.org/repositories/devel:kubic:libcontainers:stable:cri-o:$CRIO_VERSION/$OS/Release.key | \
-    sudo apt-key add -
-curl -L https://download.opensuse.org/repositories/devel:/kubic:/libcontainers:/stable/$OS/Release.key | \
-    sudo apt-key add -
-```
-
-### Update package lists
-```bash
-sudo apt update
-```
-
-## Step 3: Install CRI-O
-```bash
-sudo apt install -y cri-o cri-o-runc
-```
-
-## Step 4: Install CNI Plugins for CRI-O
-```bash
-sudo apt install -y containernetworking-plugins
-```
-
-## Step 5: Configure CRI-O
-Edit the CRI-O configuration file:
-```bash
-sudo vi /etc/crio/crio.conf
-```
-Ensure the following settings are included:
-```ini
-[crio]
-# CRI-O reads its storage defaults from the containers/storage configuration file, /etc/containers/storage.conf
-# Modify storage.conf if you want to change default storage for all tools that use containers/storage
-
-# The "crio.runtime" table contains settings pertaining to the OCI runtime used and options for how to set up and manage the OCI runtime.
-[crio.runtime]
-
-# Path to the "root directory". CRI-O stores all of its data, including containers images, in this directory.
-root = "/var/lib/crio"
-
-# A necessary file for CRI-O to operate is the crio.conf file, which is typically located in /etc/crio.
-# It is mandatory for this file to exist.
-
-# The CRI-O container engine uses OCI runtime technology to provide a real Linux container runtime environment.
-[crio.network]
-
-# network_dir is where CRI-O will look for network configuration files
-network_dir = "/etc/cni/net.d/"
-
-# plugin_dirs is a list of directories where CNI plugin binaries are located
-plugin_dirs = [
-    "/usr/lib/cni",
-    "/opt/cni/bin"
-]
-
-# Additional CRI-O settings can be set and customized according to your specific needs.
+## Architecture
 
 ```
-Restart CRI-O:
-```bash
-sudo systemctl restart crio
+                 ┌──────────────────────┐
+                 │  Load balancer :6443 │   (HAProxy / cloud LB)
+                 └──────────┬───────────┘
+        ┌───────────────────┼───────────────────┐
+  ┌─────▼─────┐       ┌─────▼─────┐       ┌─────▼─────┐
+  │ master-1  │       │ master-2  │       │ master-3  │   control plane + etcd
+  └───────────┘       └───────────┘       └───────────┘
+        ┌───────────────────┴───────────────────┐
+  ┌─────▼─────┐                           ┌─────▼─────┐
+  │ worker-1  │                           │ worker-2  │
+  └───────────┘                           └───────────┘
 ```
 
-## Step 6: Install CRI-O Tools
+| Component | Version |
+|---|---|
+| Ubuntu | 22.04 |
+| Kubernetes (kubeadm, kubelet, kubectl) | v1.32 |
+| CRI-O | v1.32 |
+| Calico | v3.29 |
+
+## 1. Prepare every node
+
+`install-node.sh` disables swap, loads `overlay` / `br_netfilter`, sets sysctl,
+adds the official `pkgs.k8s.io` and CRI-O repositories, and installs CRI-O + kubeadm.
+
 ```bash
-sudo apt install -y cri-tools
-sudo crictl --runtime-endpoint unix:///var/run/crio/crio.sock version
+sudo ./install-node.sh
 ```
 
-Enable command completion:
-```bash
-sudo su -
-crictl completion > /etc/bash_completion.d/crictl
-source ~/.bashrc
-crictl
-```
+Open the ports Kubernetes needs (6443, 2379-2380, 10250, 10257, 10259 on control planes; 10250 and 30000-32767 on workers).
 
-## Step 7: Install Kubernetes (kubeadm, kubelet, kubectl)
-### Open necessary ports
-```bash
-sudo iptables -A INPUT -p tcp --dport 6443 -j ACCEPT
-```
+## 2. Initialize the first control plane
 
-### Disable swap
-```bash
-sudo swapoff -a
-sudo sed -i '/swap/s/^/#/' /etc/fstab
-```
+`LB_ENDPOINT` is the load balancer address in front of all masters.
+Pointing it at one master works for a lab, but then that master is a single point of failure.
 
-### Add Kubernetes repository
 ```bash
-sudo apt-get install -y apt-transport-https ca-certificates curl gpg
-sudo mkdir -p -m 755 /etc/apt/keyrings
-curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.32/deb/Release.key | \
-    sudo gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.32/deb/ /' | \
-    sudo tee /etc/apt/sources.list.d/kubernetes.list
-sudo apt-get update
-```
+sudo kubeadm init \
+  --control-plane-endpoint "LB_ENDPOINT:6443" \
+  --upload-certs \
+  --pod-network-cidr 192.168.0.0/16
 
-### Install Kubernetes components
-```bash
-sudo apt-get install -y kubelet kubeadm kubectl
-sudo apt-mark hold kubelet kubeadm kubectl
-sudo systemctl enable --now kubelet
-```
-
-### Enable IP forwarding
-```bash
-sudo sed -i '/^net.ipv4.ip_forward=/{h;s/=.*/=1/};${x;/^$/{s//net.ipv4.ip_forward=1/;H};x}' /etc/sysctl.conf
-sudo sysctl -p
-```
-
-## Step 8: Initialize Kubernetes Cluster (Master Node)
-```bash
-kubeadm init --control-plane-endpoint "172.31.34.37:6443"  # to add first master node 
-kubeadm init phase upload-certs --upload-certs
-kubeadm token create --print-join-command --certificate-key <CERT_KEY> # done add master
-u can copy token to add worker also 
-
-```
-
-### Set up Kubernetes configuration for the current user
-```bash
 mkdir -p $HOME/.kube
-sudo cp -i /etc/kubernetes/admin.conf $HOME/.kube/config
+sudo cp /etc/kubernetes/admin.conf $HOME/.kube/config
 sudo chown $(id -u):$(id -g) $HOME/.kube/config
 ```
 
-### Install a CNI (Calico)
+## 3. Install the CNI (Calico)
+
 ```bash
-kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.25.0/manifests/calico.yaml
+kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml
 ```
 
-## Step 9: Join Worker Nodes
-On each worker node, run the join command obtained from the master node:
+## 4. Join the other nodes
+
+`kubeadm init` prints two join commands. If they expired:
+
 ```bash
+# control-plane join (master-2, master-3)
+CERT_KEY=$(sudo kubeadm init phase upload-certs --upload-certs | tail -1)
+kubeadm token create --print-join-command --certificate-key "$CERT_KEY"
+
+# worker join (worker-1, worker-2)
 kubeadm token create --print-join-command
 ```
-Run the output command on the worker node.
 
-## Step 10: Verify the Cluster
-On the master node, check node status:
+Run the printed command with `sudo` on each node.
+
+## 5. Verify
+
 ```bash
 kubectl get nodes -o wide
+kubectl get pods -n kube-system
 ```
-<img width="1632" height="339" alt="Screenshot 2025-11-04 214624" src="https://github.com/user-attachments/assets/0956d61c-19c2-49d6-ad07-7ec9cd8e2bde" />
 
+<img width="1632" height="339" alt="kubectl get nodes" src="https://github.com/user-attachments/assets/0956d61c-19c2-49d6-ad07-7ec9cd8e2bde" />
+
+## What I learned
+
+- kubeadm preflight fails without `br_netfilter` and `net.bridge.bridge-nf-call-iptables=1`.
+- `--upload-certs` lets new control-plane nodes fetch the cluster certificates securely.
+- Real HA needs a load balancer in front of the API servers, not a single master IP.
